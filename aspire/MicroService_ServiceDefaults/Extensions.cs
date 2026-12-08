@@ -51,7 +51,7 @@ namespace Microsoft.Extensions.Hosting
                 })
                 .WithTracing(tracing =>
                 {
-                    tracing.AddSource(builder.Environment.ApplicationName)
+                    tracing.AddSource(builder.Environment.ApplicationName, "MassTransit") // MassTransit: saga adımlarını tek bir iz (trace) olarak gösterir
                         .AddAspNetCoreInstrumentation(tracing =>
                             tracing.Filter = context =>
                                 !context.Request.Path.StartsWithSegments(HealthEndpointPath)
