@@ -1,42 +1,105 @@
-# Saga Orkestrasyonu ve RabbitMQ Streams
+<div align="center">
 
-Bu proje iki şeyi göstermek için yazıldı:
+# Saga Orkestrasyonu · RabbitMQ Streams
 
-1. **Saga orkestrasyonu:** Birden çok servise yayılan bir sipariş işleminin merkezi bir orkestratör tarafından adım adım yürütülmesi ve bir adım başarısız olunca önceki adımların geri alınması (telafi).
-2. **RabbitMQ Streams:** Servisler arasındaki bütün mesajların klasik kuyruklar yerine stream'ler üzerinden akması. Okunan yer (offset) broker'da saklanır, tek aktif tüketici vardır, mesajlar okunduktan sonra da silinmez.
+Mikroservisler arasında dağıtık bir sipariş işleminin **merkezi bir saga orkestratörüyle** yürütüldüğü, bütün mesajların **RabbitMQ Streams** üzerinden aktığı, .NET Aspire tabanlı bir örnek uygulama.
 
-Geri kalan her şey (endpoint'ler, veritabanı kodu, Gateway) bu iki konuyu göstermeye yetecek kadar sade tutuldu.
+![.NET 10](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)
+![Aspire 17](https://img.shields.io/badge/Aspire-17-512BD4)
+![RabbitMQ Streams](https://img.shields.io/badge/RabbitMQ-Streams-FF6600?logo=rabbitmq&logoColor=white)
+![MassTransit 9.3.1](https://img.shields.io/badge/MassTransit-9.3.1-1E88E5)
+![YARP](https://img.shields.io/badge/Gateway-YARP-0078D4)
+
+[Hızlı başlangıç](#hızlı-başlangıç) · [Mimari](#mimari) · [Saga akışı](#saga-akışı) · [Teslim garantileri](#teslim-garantileri) · [Test senaryoları](#test-senaryoları)
+
+</div>
+
+---
+
+## Genel bakış
+
+Proje iki konuyu göstermek için tasarlandı; geri kalan her şey (endpoint'ler, veritabanı erişimi, Gateway) bu iki konuyu anlatmaya yetecek kadar sade tutuldu.
+
+| | Konu | Bu projede |
+|---|---|---|
+| 🔁 | **Saga orkestrasyonu** | Sipariş; müşteri, stok, sipariş ve ödeme servislerine yayılan adımlarla ilerler. Bir adım başarısız olursa önceki adımlar geri alınır (telafi). |
+| 🌊 | **RabbitMQ Streams** | Servisler arası bütün mesajlar stream'lerden akar. Okunan yer (offset) broker'da saklanır, tek aktif tüketici vardır, mesajlar okunduktan sonra silinmez. |
+
+**Öne çıkanlar**
+
+- Her servis kendi adını taşıyan **tek bir stream**'den okur; servisler birbirini doğrudan çağırmaz.
+- Saga, MassTransit **state machine** olarak tek dosyada tanımlıdır ve durumu Postgres'te tutulur.
+- Her adım, **aynı mesaj ikinci kez gelse bile** zarar vermeyecek şekilde yazılmıştır.
+- Bir siparişin bütün yolculuğu Aspire panelinde **tek bir trace** olarak izlenebilir.
 
 ## İçindekiler
 
-- [Teknolojiler](#teknolojiler)
-- [Mimari](#mimari)
-- [Servisler ve veritabanları](#servisler-ve-veritabanları)
-- [Proje yapısı](#proje-yapısı)
-- [Gateway rotaları](#gateway-rotaları)
-- [Mesajlaşma: RabbitMQ Streams ve MassTransit](#mesajlaşma-rabbitmq-streams-ve-masstransit)
-- [Saga](#saga)
-- [Teslim garantileri](#teslim-garantileri)
-- [Çalıştırma](#çalıştırma)
-- [Test senaryoları](#test-senaryoları)
-- [Bilinen sınırlamalar](#bilinen-sınırlamalar)
-- [Yeni bir şey eklemek](#yeni-bir-şey-eklemek)
+1. [Hızlı başlangıç](#hızlı-başlangıç)
+2. [Mimari](#mimari)
+3. [Servisler](#servisler)
+4. [Saga akışı](#saga-akışı)
+5. [Mesajlaşma](#mesajlaşma)
+6. [Teslim garantileri](#teslim-garantileri)
+7. [Test senaryoları](#test-senaryoları)
+8. [Proje yapısı](#proje-yapısı)
+9. [Geliştirme](#geliştirme)
+10. [Sorun giderme](#sorun-giderme)
+11. [Bilinen sınırlamalar](#bilinen-sınırlamalar)
 
-## Teknolojiler
+---
 
-| Konu | Kullanılan |
+## Hızlı başlangıç
+
+### Gereksinimler
+
+| Araç | Not |
 |---|---|
-| Platform | .NET 10 |
-| Yerel ortam | Aspire 17 (AppHost tüm servisleri ve container'ları birlikte başlatır) |
-| Mesajlaşma | RabbitMQ 4 + stream eklentisi, MassTransit 9.3.1 (`MassTransit.RabbitMQ.Stream`) |
-| Saga | MassTransit state machine, durum Postgres'te (EF Core) |
-| Gateway | YARP (yalnızca yönlendirme) |
-| Veritabanları | SQL Server, MongoDB, Cosmos DB (emülatör), PostgreSQL |
-| İzleme | OpenTelemetry, Aspire paneli |
+| [.NET 10 SDK](https://dotnet.microsoft.com/download) | |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Çalışır durumda olmalı |
+| MassTransit v9 lisans anahtarı | Geliştirme ortamında da gerekli, bkz. [lisans](https://masstransit.massient.com/configuration/license/) |
+
+> [!IMPORTANT]
+> MassTransit v9 ticari bir üründür. Lisans anahtarı girilmeden MassTransit kullanan servisler başlamaz; Aspire panelinde `masstransit-license` parametresini bekler.
+
+### Kurulum ve çalıştırma
+
+**1. Lisans anahtarını tanımlayın.** Anahtar depoya değil, AppHost'un user-secrets'ına yazılır. Çok satırlı bir anahtarda BEGIN/END satırlarını çıkarıp tek satır olarak girin.
+
+```powershell
+dotnet user-secrets set "Parameters:masstransit-license" "<lisans-anahtarı>" --project aspire/Microservice.AppHost
+```
+
+**2. Uygulamayı başlatın.** Container'lar ilk açılışta indirilir; Cosmos DB emülatörünün hazırlanması birkaç dakika sürebilir.
+
+```powershell
+dotnet run --project aspire/Microservice.AppHost
+```
+
+**3. İlk siparişi gönderin.**
+
+```http
+POST http://localhost:5202/api/orders
+Content-Type: application/json
+
+{ "customerId": "11111111-1111-1111-1111-111111111111",
+  "items": [ { "productId": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "quantity": 2 } ] }
+```
+
+İstek hemen `202 Accepted` ve bir `orderId` döner. Birkaç saniye sonra `GET http://localhost:5202/api/orders/{orderId}` ile siparişin `Completed` olduğunu görebilirsiniz. Hazır senaryoların tamamı [saga.http](saga.http) dosyasındadır.
+
+### Adresler
+
+| Adres | Açıklama |
+|---|---|
+| https://localhost:17218 | Aspire paneli: kaynaklar, loglar, trace'ler (`--launch-profile http` ile http://localhost:15143) |
+| http://localhost:5202 | API Gateway: bütün istekler buraya |
+| http://localhost:15672 | RabbitMQ yönetim paneli (kullanıcı bilgileri Aspire panelinde `rabbitmq` kaynağının ayrıntılarında) |
+
+---
 
 ## Mimari
 
-İstemci yalnızca Gateway'i görür. Saga'yı Order servisi başlatır, orkestratör yönetir. Servisler birbirini doğrudan çağırmaz; aralarındaki her şey RabbitMQ'daki stream'lerden geçer ve her servisin kendine ait bir stream'i vardır.
+İstemci yalnızca Gateway'i görür. Saga'yı **Order servisi başlatır**, **orkestratör yönetir**. Servisler arasındaki her şey RabbitMQ'daki stream'lerden geçer.
 
 ```mermaid
 flowchart TB
@@ -64,120 +127,67 @@ flowchart TB
     rabbit -->|"SagaCompleted, SagaFailed"| notification["Notification<br/>terminale yazar"]
 ```
 
-Gateway'den saga adımlarına giden kesikli ok: rotalar hazır, ama o servislerde henüz HTTP endpoint'i yok (bkz. [Yeni bir şey eklemek](#yeni-bir-şey-eklemek)).
+> [!NOTE]
+> Gateway'den saga adımlarına giden kesikli ok: rotalar hazır, ancak bu servislerde henüz HTTP endpoint'i yok. Bkz. [Geliştirme](#geliştirme).
 
-## Servisler ve veritabanları
+### Teknoloji yığını
 
-| Servis | Veritabanı | Ne yapar | Okuduğu stream |
+| Katman | Teknoloji |
+|---|---|
+| Platform | .NET 10 |
+| Yerel ortam | .NET Aspire 17: bütün servisleri ve container'ları tek komutla başlatır |
+| Mesajlaşma | RabbitMQ 4 + stream eklentisi, MassTransit 9.3.1 (`MassTransit.RabbitMQ.Stream`) |
+| Saga | MassTransit state machine, EF Core ile PostgreSQL'de kalıcı |
+| API Gateway | YARP, yalnızca yönlendirme |
+| Veritabanları | SQL Server, MongoDB, Azure Cosmos DB (emülatör), PostgreSQL |
+| Gözlemlenebilirlik | OpenTelemetry, Aspire paneli |
+
+---
+
+## Servisler
+
+| Servis | Veritabanı | Sorumluluk | Stream |
 |---|---|---|---|
-| **Order** | Cosmos DB | `POST /api/orders` ile siparişi "Pending" kaydeder ve saga'yı başlatır. Saga'da siparişi onaylar, tamamlar ya da iptal eder. | `order-service` |
-| **Orkestratör** | Postgres (`sagadb`) | Saga'nın hangi adımda olduğunu tutar, her olayda sıradaki komutu yayımlar. HTTP'si yok. | `orchestrator` |
-| **Customer** | SQL Server | Müşteri var ve aktif mi? | `customer-service` |
-| **Product** | MongoDB | Stok ayırır, telafide iade eder. Fiyatı ve toplam tutarı hesaplar. | `product-service` |
-| **Payment** | Postgres (`paymentdb`) | Ödemeyi alır; 10.000 TL üstünü reddeder. | `payment-service` |
-| **Notification** | Yok | Saga'nın sonucunu terminale yazar. | `notification-service` |
-| **Gateway** | Yok | `/api/*` isteklerini ilgili servise yönlendirir. | — |
+| **Order** | Cosmos DB | Siparişi `Pending` olarak kaydeder ve saga'yı başlatır; saga içinde siparişi onaylar, tamamlar veya iptal eder. | `order-service` |
+| **Orkestratör** | PostgreSQL (`sagadb`) | Saga'nın durumunu tutar ve her olayda sıradaki komutu yayımlar. HTTP arayüzü yoktur. | `orchestrator` |
+| **Customer** | SQL Server | Müşterinin var ve aktif olduğunu doğrular. | `customer-service` |
+| **Product** | MongoDB | Stok ayırır, fiyat ve toplamı hesaplar; telafide stoğu iade eder. | `product-service` |
+| **Payment** | PostgreSQL (`paymentdb`) | Ödemeyi alır; 10.000 TL üzerini reddeder. | `payment-service` |
+| **Notification** | — | Saga sonucunu terminale yazar. | `notification-service` |
+| **Gateway** | — | `/api/*` isteklerini ilgili servise yönlendirir. | — |
 
-Sipariş kimliği, saga kimliği ve mesajlardaki `CorrelationId` aynı değerdir. Bir siparişi tüm sistemde bu tek kimlikle izleyebilirsiniz.
+> [!TIP]
+> Sipariş kimliği, saga kimliği ve mesajlardaki `CorrelationId` **aynı değerdir**. Bir siparişi bütün sistemde bu tek kimlikle izleyebilirsiniz.
 
-Açılışta yüklenen test verisi:
+### API Gateway rotaları
 
-| Tür | Kimlik | Bilgi |
+Rotalar [appsettings.json](src/gateway/YarpGateway/appsettings.json) içinde tanımlıdır; servis adresleri Aspire servis keşfiyle çözülür. Kimlik doğrulama veya hız sınırlama uygulanmaz.
+
+| Yol | Hedef | Endpoint'ler |
+|---|---|---|
+| `/api/orders/**` | order-service | `POST /api/orders` · `GET /api/orders/{id}` |
+| `/api/customers/**` | customer-service | Henüz yok |
+| `/api/products/**` | product-service | Henüz yok |
+| `/api/payments/**` | payment-service | Henüz yok |
+
+### Başlangıç verisi
+
+| Tür | Kimlik | Açıklama |
 |---|---|---|
 | Müşteri | `11111111-1111-1111-1111-111111111111` | Ali, aktif |
 | Müşteri | `22222222-2222-2222-2222-222222222222` | Ayşe, pasif |
 | Ürün | `aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa` | Klavye, 100 TL, stok 10 |
 | Ürün | `bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb` | Dizüstü bilgisayar, 20.000 TL, stok 5 |
 
-## Proje yapısı
+---
 
-```
-aspire/
-  Microservice.AppHost/          Tüm servisleri ve container'ları tanımlar (AppHost.cs)
-  MicroService_ServiceDefaults/  Sağlık kontrolleri, OpenTelemetry, servis keşfi
-shared/
-  SharedBus/
-    Messages.cs                  Bütün mesaj sözleşmeleri (komutlar ve olaylar)
-    SagaBus.cs                   Her servisin MassTransit + stream kurulumu
-src/
-  gateway/YarpGateway/           Rotalar appsettings.json içinde
-  orchestrator/SagaOrchestrator/
-    OrderSaga.cs                 Saga state machine (bütün akış burada)
-    SagaState.cs, SagaStateMap.cs, SagaDb.cs
-  services/
-    OrderService/                OrderStep.cs + POST/GET /api/orders
-    CustomerService/             CustomerStep.cs
-    ProductService/              ProductStep.cs
-    PaymentService/              PaymentStep.cs
-    NotificationService/         NotificationStep.cs
-saga.http                        Dört test senaryosu
-```
+## Saga akışı
 
-Her serviste saga adımı `...Step.cs` adlı tek bir MassTransit consumer'ıdır. Her `.cs` dosyasında tek bir sınıf var; tek istisna, tüm akışı bir bakışta göstermek için bir arada tutulan `Messages.cs`.
+Saga'nın tamamı [OrderSaga.cs](src/orchestrator/SagaOrchestrator/OrderSaga.cs) içindeki `Initially(...)` ve `During(...)` bloklarında tanımlıdır. Durum her olaydan sonra `sagadb`'ye yazılır.
 
-## Gateway rotaları
+### Durum makinesi
 
-Gateway yalnızca yönlendirme yapar: kimlik doğrulama ya da hız sınırı yoktur. Rotalar [appsettings.json](src/gateway/YarpGateway/appsettings.json) içindedir. Servis adresleri (`http://order-service` gibi) Aspire'ın servis keşfiyle çözülür.
-
-| Yol | Hedef servis | Durum |
-|---|---|---|
-| `/api/orders/**` | order-service | `POST /api/orders`, `GET /api/orders/{id}` |
-| `/api/customers/**` | customer-service | Rota hazır, endpoint yok (404) |
-| `/api/products/**` | product-service | Rota hazır, endpoint yok (404) |
-| `/api/payments/**` | payment-service | Rota hazır, endpoint yok (404) |
-
-Orkestratörün ve Notification'ın rotası yok: orkestratör yalnızca stream'den çalışır, Notification ise sadece terminale yazar.
-
-## Mesajlaşma: RabbitMQ Streams ve MassTransit
-
-### Stream ile kuyruk arasındaki fark
-
-| | Klasik kuyruk | Stream |
-|---|---|---|
-| Okunan mesaj | Silinir | Kalır (burada 7 gün) |
-| Nerede kalındığı | Broker mesajı siler, iz tutmaz | Her okuyucunun offset'i broker'da saklanır |
-| Yeniden okuma | Mümkün değil | Herhangi bir offset'ten okunabilir |
-| Protokol | AMQP (5672) | Stream protokolü (5552) |
-
-### Topoloji: bir mesaj stream'e nasıl ulaşır
-
-MassTransit her mesaj türü için o türün adını taşıyan bir exchange açar (örneğin `SharedBus:ValidateCustomer`). Bir servis bir türü dinliyorsa, o servisin stream'i bu exchange'e bağlanır. Böylece yayımlayan taraf alıcının adını bilmez; yalnızca mesaj türünü bilir.
-
-```mermaid
-flowchart LR
-    orc["Orkestratör"] -->|Publish ValidateCustomer| ex1{{"exchange<br/>SharedBus:ValidateCustomer"}}
-    ex1 --> st1[["stream<br/>customer-service"]]
-    st1 -->|stream protokolü, 5552| cus["CustomerStep"]
-    cus -->|Publish CustomerValidated| ex2{{"exchange<br/>SharedBus:CustomerValidated"}}
-    ex2 --> st2[["stream<br/>orchestrator"]]
-    st2 --> orc
-```
-
-Yayımlama AMQP (5672) üzerinden, okuma ise stream protokolü (5552) üzerinden yapılır. MassTransit 9.3.1'de stream'ler yalnızca okuma tarafında yerel protokolü kullanır.
-
-### Mesaj sözleşmeleri
-
-Bütün mesajlar [Messages.cs](shared/SharedBus/Messages.cs) içinde. Komutları orkestratör yayımlar, olayları adımı işleyen servis.
-
-| Komut | İşleyen | Olası olaylar |
-|---|---|---|
-| `SagaStarted` (olay, Order yayımlar) | Orkestratör | — |
-| `ValidateCustomer` | Customer | `CustomerValidated`, `CustomerRejected` |
-| `ReserveStock` | Product | `StockReserved` (fiyat ve toplamla), `StockRejected` |
-| `ConfirmOrder` | Order | `OrderConfirmed` |
-| `ProcessPayment` | Payment | `PaymentCompleted`, `PaymentFailed` |
-| `CompleteOrder` | Order | `OrderCompleted` |
-| `CancelOrder` (telafi) | Order | `OrderCancelled` |
-| `ReleaseStock` (telafi) | Product | `StockReleased` |
-| `SagaCompleted`, `SagaFailed` (olay, orkestratör yayımlar) | Notification | — |
-
-Bir adım ilk denemeye ek olarak 3 yeniden denemeden sonra da hata verirse MassTransit kendiliğinden `Fault<komut>` olayını yayımlar (örneğin `Fault<ConfirmOrder>`). Orkestratör bunu da bir başarısızlık olarak işler.
-
-## Saga
-
-Bütün akış [OrderSaga.cs](src/orchestrator/SagaOrchestrator/OrderSaga.cs) içindeki `Initially(...)` ve `During(...)` bloklarındadır. Saga'nın durumu her olaydan sonra `sagadb`'deki tek tabloya yazılır.
-
-### Durum diyagramı
+Ok etiketleri `gelen olay / yayımlanan komut` biçimindedir.
 
 ```mermaid
 stateDiagram-v2
@@ -202,21 +212,21 @@ stateDiagram-v2
     Compensated --> [*]
 ```
 
-Okların etiketi "gelen olay / yayımlanan komut" biçimindedir.
+| Kural | Açıklama |
+|---|---|
+| **Telafi** | Hangi adımda olursa olsun önce sipariş iptal edilir, stok tutulmuşsa ardından iade edilir. Hiçbir sipariş yarım durumda kalmaz; sebebiyle birlikte `Cancelled` olur. |
+| **Hata** | Bir adım yeniden denemelere rağmen başarısız olursa MassTransit `Fault<komut>` yayımlar; orkestratör bunu başarısızlık olarak işler. |
+| **Uymayan olaylar** | Saga'nın o anki durumuna uymayan bir olay (tekrar gelen veya geç kalan) `OnUnhandledEvent(Ignore)` ile atlanır. |
 
-**Telafi kuralı:** Hangi adımda olursa olsun önce sipariş iptal edilir, stok tutulmuşsa ardından iade edilir. Böylece hiçbir sipariş "Pending" ya da "Confirmed" durumunda asılı kalmaz; sebebiyle birlikte "Cancelled" olur.
-
-**Uymayan olaylar:** Saga'nın o anki durumuna uymayan bir olay (aynı olayın ikinci kopyası ya da geç kalan bir olay) `OnUnhandledEvent(Ignore)` ile sessizce atlanır. Bu, tekrar gelen mesajlara karşı orkestratörün korumasıdır.
-
-**Sonuç durumları:**
-
-| Saga durumu | Anlamı | Siparişin durumu |
+| Sonuç | Anlamı | Sipariş |
 |---|---|---|
-| `Completed` | Her şey başarılı | `Completed` |
+| `Completed` | Bütün adımlar başarılı | `Completed` |
 | `Failed` | Stok tutulmadan başarısız (müşteri reddi, yetersiz stok) | `Cancelled` |
-| `Compensated` | Stok tutulduktan sonra başarısız, stok iade edildi | `Cancelled` |
+| `Compensated` | Stok tutulduktan sonra başarısız; stok iade edildi | `Cancelled` |
 
 ### Başarılı sipariş
+
+`POST` saga'nın bitmesini beklemez: sipariş kaydedilip `SagaStarted` yayımlandığı anda `202` döner, saga arka planda ilerler.
 
 ```mermaid
 sequenceDiagram
@@ -256,11 +266,12 @@ sequenceDiagram
     O-->>C: 200 { status: "Completed" }
 ```
 
-POST isteği saga'nın bitmesini beklemez: sipariş kaydedilip `SagaStarted` yayımlandığı anda `202` döner. Saga arka planda ilerler; sonucu GET ile sorarsınız.
+<details>
+<summary><b>Telafi örneği: ödeme reddedildi</b></summary>
 
-### Telafi: ödeme reddedildi
+<br>
 
-Dizüstü bilgisayar 20.000 TL olduğu için ödeme limiti (10.000 TL) aşılır. Bu noktada stok zaten ayrılmıştır, bu yüzden iptalden sonra iade edilir.
+Dizüstü bilgisayar 20.000 TL olduğu için ödeme limiti (10.000 TL) aşılır. Stok bu noktada ayrılmış olduğundan, sipariş iptal edildikten sonra iade edilir.
 
 ```mermaid
 sequenceDiagram
@@ -287,9 +298,58 @@ sequenceDiagram
     N->>N: [BİLDİRİM] Sipariş başarısız
 ```
 
+</details>
+
+---
+
+## Mesajlaşma
+
+### Stream ve klasik kuyruk
+
+| | Klasik kuyruk | Stream |
+|---|---|---|
+| Okunan mesaj | Silinir | Saklanır (bu projede 7 gün) |
+| Okuma konumu | Tutulmaz | Her okuyucunun offset'i broker'da saklanır |
+| Yeniden okuma | Mümkün değil | Herhangi bir offset'ten |
+| Protokol | AMQP (5672) | Stream protokolü (5552) |
+
+### Topoloji
+
+MassTransit her mesaj türü için o türün adını taşıyan bir exchange oluşturur (ör. `SharedBus:ValidateCustomer`). Bir türü dinleyen servisin stream'i bu exchange'e bağlanır; böylece yayımlayan taraf alıcıyı bilmez, yalnızca mesaj türünü bilir.
+
+```mermaid
+flowchart LR
+    orc["Orkestratör"] -->|Publish ValidateCustomer| ex1{{"exchange<br/>SharedBus:ValidateCustomer"}}
+    ex1 --> st1[["stream<br/>customer-service"]]
+    st1 -->|stream protokolü, 5552| cus["CustomerStep"]
+    cus -->|Publish CustomerValidated| ex2{{"exchange<br/>SharedBus:CustomerValidated"}}
+    ex2 --> st2[["stream<br/>orchestrator"]]
+    st2 --> orc
+```
+
+Yayımlama AMQP (5672), okuma ise yerel stream protokolü (5552) üzerinden yapılır.
+
+### Mesaj sözleşmeleri
+
+Bütün sözleşmeler [Messages.cs](shared/SharedBus/Messages.cs) dosyasındadır. Komutları orkestratör, olayları adımı işleyen servis yayımlar.
+
+| Mesaj | İşleyen | Sonuç olayları |
+|---|---|---|
+| `SagaStarted` *(olay)* | Orkestratör | — |
+| `ValidateCustomer` | Customer | `CustomerValidated` · `CustomerRejected` |
+| `ReserveStock` | Product | `StockReserved` · `StockRejected` |
+| `ConfirmOrder` | Order | `OrderConfirmed` |
+| `ProcessPayment` | Payment | `PaymentCompleted` · `PaymentFailed` |
+| `CompleteOrder` | Order | `OrderCompleted` |
+| `CancelOrder` *(telafi)* | Order | `OrderCancelled` |
+| `ReleaseStock` *(telafi)* | Product | `StockReleased` |
+| `SagaCompleted` · `SagaFailed` *(olay)* | Notification | — |
+
+---
+
 ## Teslim garantileri
 
-İstenen iki şey var: bir mesaj kaybolmamalı ve birden fazla kez işlenmemeli. Bir mesajın tek bir servisteki yolu şöyle:
+Hedef: **bir mesaj kaybolmamalı ve birden fazla kez işlenmemeli.** Bir mesajın tek bir servisteki yolu:
 
 ```mermaid
 flowchart LR
@@ -302,60 +362,144 @@ flowchart LR
     err --> comp["Orkestratör telafiyi başlatır"]
 ```
 
-| Garanti | Nasıl sağlanıyor |
+| Garanti | Mekanizma |
 |---|---|
-| Yayımlanan mesaj kaybolmaz | MassTransit her mesajda broker onayını (publisher confirm) bekler. |
-| Okunmuş ama işlenmemiş mesaj kaybolmaz | Offset ancak mesaj işlendikten sonra ilerler. Servis çökerse saklanan son offset'ten devam eder. |
-| Aynı mesaj iki kopya tarafından paralel işlenmez | Tek aktif tüketici: aynı servisten birden çok kopya çalışsa da stream'i yalnızca biri okur. |
-| Kalıcı hata saga'yı kilitlemez | 3 yeniden denemeden sonra mesaj `_error` kuyruğuna taşınır, `Fault<T>` yayımlanır ve saga iptal yoluna girer. |
-| Tekrar gelen mesaj zarar vermez | Aşağıdaki tablo. |
+| Yayımlanan mesaj kaybolmaz | Her mesajda broker onayı (publisher confirm) beklenir. |
+| Okunan ama işlenmeyen mesaj kaybolmaz | Offset yalnızca mesaj işlendikten sonra ilerler; servis yeniden başlayınca kaldığı yerden devam eder. |
+| Paralel tekrar işleme olmaz | Tek aktif tüketici: birden çok kopya çalışsa da stream'i yalnızca biri okur. |
+| Kalıcı hata saga'yı kilitlemez | Yeniden denemelerden sonra mesaj `_error` kuyruğuna taşınır ve `Fault<T>` ile telafi başlar. |
+| Tekrar gelen mesaj zarar vermez | Her adım idempotent yazılmıştır (aşağıda). |
 
-Offset en geç 1 saniyede bir saklanır. Bu yüzden bir çökmeden sonra son birkaç mesaj yeniden gelebilir. Ayrıca yayımlama AMQP üzerinden yapıldığından broker tekrar yazılan bir mesajı kendisi ayıklamaz. Bu iki durumu her adımın kendisi karşılar:
+> [!NOTE]
+> Offset en geç saniyede bir saklandığından, bir çökmeden sonra son birkaç mesaj yeniden gelebilir. Yayımlama AMQP üzerinden yapıldığı için broker tekrar yazılan mesajları ayıklamaz. Bu durumları her adım kendisi karşılar:
 
-| Adım | Tekrar gelirse neden zararsız |
+| Adım | Tekrar gelen mesaj neden zararsız |
 |---|---|
 | Customer | Yalnızca okuma yapar. |
-| Product: stok ayırma | Tek atomik güncelleme: stok yalnızca bu saga henüz ayırmadıysa düşer (`Reservations` listesinde saga kimliği aranır). |
-| Product: stok iadesi | Stok yalnızca bu saga hâlâ tutuyorsa geri verilir. |
-| Payment | Saga kimliği birincil anahtar: aynı saga için ikinci ödeme alınmaz, kayıtlı sonuç tekrar yayımlanır. |
-| Order | Her komut yalnızca beklenen durumdaki siparişi değiştirir; eski bir komut ileri bir durumu geri alamaz. |
-| Orkestratör | O anki duruma uymayan olayı yok sayar. |
+| Product · ayırma | Tek atomik güncelleme; stok yalnızca bu saga henüz ayırmadıysa düşer. |
+| Product · iade | Stok yalnızca bu saga hâlâ tutuyorsa geri verilir. |
+| Payment | Saga kimliği birincil anahtardır; ikinci ödeme alınmaz, kayıtlı sonuç tekrar yayımlanır. |
+| Order | Her komut yalnızca beklenen durumdaki siparişi değiştirir. |
+| Orkestratör | Mevcut duruma uymayan olayları yok sayar. |
 
-Bu kuralların hepsi tek bir yerde kurulur: [SagaBus.cs](shared/SharedBus/SagaBus.cs).
+Bu kuralların kurulumu tek bir dosyadadır: [SagaBus.cs](shared/SharedBus/SagaBus.cs).
 
-## Çalıştırma
+---
 
-### Gereksinimler
+## Test senaryoları
 
-- .NET 10 SDK
-- Docker Desktop (çalışır durumda)
-- MassTransit v9 lisans anahtarı. v9 ücretli bir üründür ve anahtar geliştirme makinesinde de gereklidir; anahtar yoksa servisler açılışta durur. Ayrıntılar: [MassTransit lisans yapılandırması](https://masstransit.massient.com/configuration/license/).
+[saga.http](saga.http) dosyası Rider, Visual Studio ve VS Code (REST Client) ile çalıştırılabilir. Her `POST` hemen `202` ve `orderId` döner; birkaç saniye sonra altındaki `GET` ile sonucu kontrol edin.
 
-### Lisans anahtarını girmek
+| # | Senaryo | İstek | Sipariş | Saga | Bildirim |
+|:-:|---|---|---|---|---|
+| 1 | ✅ Başarılı | Ali · klavye × 2 | `Completed` · 200 TL | `Completed` | Sipariş tamamlandı |
+| 2 | ⛔ Pasif müşteri | Ayşe · klavye × 1 | `Cancelled` · "Müşteri pasif" | `Failed` | Sipariş başarısız |
+| 3 | 📦 Yetersiz stok | Ali · klavye × 50 | `Cancelled` · "Yetersiz stok" | `Failed` | Sipariş başarısız |
+| 4 | 💳 Ödeme reddi | Ali · dizüstü × 1 | `Cancelled` · "Ödeme reddedildi" | `Compensated` | Sipariş başarısız |
 
-AppHost, anahtarı gizli bir `masstransit-license` parametresi olarak alır ve MassTransit kullanan her servise `MT_LICENSE` ortam değişkeni olarak geçirir. Anahtarı AppHost'un user-secrets'ına bir kez girmeniz yeterli:
+### Gözlemleme
 
-```powershell
-dotnet user-secrets set "Parameters:masstransit-license" "<lisans-anahtarı>" --project aspire/Microservice.AppHost
-```
-
-Anahtar birden çok satırlıysa BEGIN/END satırlarını çıkarıp tek satır olarak girin. Girmezseniz Aspire paneli açılışta sorar.
-
-### Başlatmak
-
-```powershell
-dotnet run --project aspire/Microservice.AppHost
-```
-
-İlk açılışta container imajları indirilir; Cosmos DB emülatörünün hazır olması birkaç dakika sürebilir. Bütün kaynaklar panelde "Running" olduğunda sistem hazırdır.
-
-| Adres | Ne |
+| Nerede | Ne görülür |
 |---|---|
-| https://localhost:17218 | Aspire paneli: kaynaklar, loglar, trace'ler (`--launch-profile http` ile http://localhost:15143) |
-| http://localhost:5202 | Gateway (istekler buraya) |
-| http://localhost:15672 | RabbitMQ yönetim paneli; kullanıcı adı ve şifre Aspire panelinde `rabbitmq` kaynağının ayrıntılarında |
+| Aspire · **Traces** | Bir siparişin POST'tan bildirime kadar bütün adımları tek bir trace altında. |
+| Aspire · **Console** (`notification-service`) | Her sipariş için bir `[BİLDİRİM]` satırı. |
+| RabbitMQ · **Queues and Streams** | Altı servis kuyruğu `stream` tipinde; kalıcı hatalarda `{servis}_error` kuyrukları. |
+| RabbitMQ · **Exchanges** | Her mesaj türü için bir `SharedBus:...` exchange'i. |
+| `sagadb` | Her saga'nın `CurrentState`, tutar ve sebep bilgisi. |
+| MongoDB · `products` | Senaryo 4'ten sonra stoğun iade edildiği ve rezervasyonun silindiği. |
 
-### RabbitMQ stream eklentisi nasıl açılıyor
+<details>
+<summary><b>Garantileri elle denemek</b></summary>
+
+<br>
+
+- **Kaldığı yerden devam:** Aspire panelinden `payment-service`'i durdurun, bir sipariş gönderin, servisi yeniden başlatın. Servis saklanan offset'ten devam eder ve saga tamamlanır.
+- **Tek aktif tüketici:** Bir servisin ikinci kopyasını çalıştırın. RabbitMQ panelinde iki tüketici görünür, ancak mesajları yalnızca biri işler; aktif olan kapanınca diğeri devralır.
+
+</details>
+
+---
+
+## Proje yapısı
+
+```text
+.
+├── aspire/
+│   ├── Microservice.AppHost/          # Servis ve container tanımları (AppHost.cs)
+│   └── MicroService_ServiceDefaults/  # Sağlık kontrolleri, OpenTelemetry, servis keşfi
+├── shared/
+│   └── SharedBus/
+│       ├── Messages.cs                # Bütün mesaj sözleşmeleri
+│       └── SagaBus.cs                 # MassTransit + stream kurulumu
+├── src/
+│   ├── gateway/YarpGateway/           # Rotalar: appsettings.json
+│   ├── orchestrator/SagaOrchestrator/
+│   │   ├── OrderSaga.cs               # Saga state machine
+│   │   └── SagaState.cs, SagaStateMap.cs, SagaDb.cs
+│   └── services/
+│       ├── OrderService/              # OrderStep.cs + /api/orders
+│       ├── CustomerService/           # CustomerStep.cs
+│       ├── ProductService/            # ProductStep.cs
+│       ├── PaymentService/            # PaymentStep.cs
+│       └── NotificationService/       # NotificationStep.cs
+└── saga.http                          # Test senaryoları
+```
+
+**Kod kuralları**
+
+- Her serviste saga adımı, `...Step.cs` adlı tek bir MassTransit consumer'ıdır.
+- Her `.cs` dosyasında tek bir sınıf bulunur. İstisna: akışın bir bakışta görülebilmesi için birlikte tutulan `Messages.cs`.
+- Kod içi açıklamalar ve loglar Türkçe, tanımlayıcılar İngilizcedir.
+
+---
+
+## Geliştirme
+
+### Yeni bir HTTP endpoint'i
+
+Customer, Product ve Payment servisleri web projesidir ve Gateway rotaları hazırdır. İlgili servisin `Program.cs` dosyasına endpoint eklemeniz yeterlidir:
+
+```csharp
+app.MapGet("/api/products", async (IMongoDatabase db) => /* ... */);
+```
+
+### Saga'ya yeni bir adım
+
+1. Komut ve olay kayıtlarını [Messages.cs](shared/SharedBus/Messages.cs) dosyasına `CorrelatedBy<Guid>` ile ekleyin.
+2. İlgili serviste bir `IConsumer<YeniKomut>` yazın ve `AddSagaBus(...)` çağrısında kaydedin. Adım, aynı mesaj tekrar gelse bile güvenli olmalıdır.
+3. [OrderSaga.cs](src/orchestrator/SagaOrchestrator/OrderSaga.cs) dosyasına yeni `State` ve `Event`'leri ekleyip `During(...)` içinde geçişi tanımlayın. Başarısız olabilen adımları `Cancel(...)` ile telafi yoluna bağlayın.
+
+### Yeni bir servis
+
+AppHost'a ekleyip RabbitMQ'ya ve lisansa bağlayın; servis kendi adını taşıyan stream'den okur:
+
+```csharp
+// AppHost.cs
+builder.AddDotnetProject("yeni-servis", "../../src/services/YeniServis/YeniServis.csproj")
+    .WithReference(rabbitmq).WaitFor(rabbitmq)
+    .WithEnvironment("MT_LICENSE", mtLicense);
+
+// YeniServis/Program.cs
+builder.AddSagaBus("yeni-servis", x => x.AddConsumer<YeniStep>());
+```
+
+---
+
+## Sorun giderme
+
+<details>
+<summary><b>Servisler "Waiting" durumunda kalıyor</b></summary>
+
+<br>
+
+Aspire logunda `Waiting for value from resource 'masstransit-license'` görünüyorsa lisans anahtarı girilmemiştir. [Hızlı başlangıç](#kurulum-ve-çalıştırma) adımını uygulayın veya Aspire panelindeki **Parameters** bölümünden değeri girin.
+
+</details>
+
+<details>
+<summary><b>RabbitMQ stream eklentisi</b></summary>
+
+<br>
 
 Stream eklentisi RabbitMQ imajında varsayılan olarak kapalıdır. AppHost onu iki ortam değişkeniyle açar:
 
@@ -364,65 +508,27 @@ Stream eklentisi RabbitMQ imajında varsayılan olarak kapalıdır. AppHost onu 
 .WithEnvironment("RABBITMQ_ENABLED_PLUGINS_FILE", "/var/lib/rabbitmq/enabled_plugins")
 ```
 
-İkinci satır zorunludur: imajdaki varsayılan eklenti dosyası salt okunurdur ve yalnızca ilk satır verilirse RabbitMQ açılırken çöker. Stream portu 5552 sabit olarak dışarı açılır. Broker istemciye container'ın kendi adını bildirir ve bu ad bilgisayardan çözülemez; bu yüzden [SagaBus.cs](shared/SharedBus/SagaBus.cs) bağlantıyı her zaman aynı adres üzerinden kurar (`AddressResolver`).
+İkinci satır zorunludur: imajdaki varsayılan eklenti dosyası salt okunurdur ve yalnızca ilk satır verilirse RabbitMQ açılırken çöker. Broker istemciye container'ın kendi adını bildirdiği için [SagaBus.cs](shared/SharedBus/SagaBus.cs) bağlantıyı her zaman aynı adres üzerinden kurar (`AddressResolver`).
 
-### Rider ya da Visual Studio'da kırmızı hatalar
+</details>
 
-Paketler değiştikten sonra IDE projeleri eski hâlleriyle tutuyor olabilir (`IConsumer` ve `ConsumeContext` bulunamadı gibi). Çözüme sağ tıklayıp "Reload All Projects" deyin; geçmezse önbelleği temizleyin. `dotnet build` hatasız bitiyorsa kod doğrudur.
+<details>
+<summary><b>IDE'de derleme hataları (<code>IConsumer</code> bulunamadı vb.)</b></summary>
 
-## Test senaryoları
+<br>
 
-İstekler [saga.http](saga.http) içinde (Rider, VS Code REST Client ve Visual Studio bu dosyayı çalıştırabilir). Her POST hemen `202` ve `orderId` döner. Birkaç saniye sonra altındaki GET ile siparişin son durumuna bakın.
+Paketler değiştikten sonra IDE projeleri eski hâlleriyle tutuyor olabilir. Çözüme sağ tıklayıp **Reload All Projects** seçin; sorun sürerse önbelleği temizleyin. `dotnet build` hatasız tamamlanıyorsa kod doğrudur.
 
-| # | Senaryo | İstek | Sipariş sonucu | Saga sonucu | Bildirim |
-|---|---|---|---|---|---|
-| 1 | Başarılı | Ali, klavye × 2 | `Completed`, toplam 200 | `Completed` | Sipariş tamamlandı, 200,00 TL |
-| 2 | Pasif müşteri | Ayşe, klavye × 1 | `Cancelled`, "Müşteri pasif" | `Failed` | Sipariş başarısız |
-| 3 | Yetersiz stok | Ali, klavye × 50 | `Cancelled`, "Yetersiz stok: ..." | `Failed` | Sipariş başarısız |
-| 4 | Ödeme reddi | Ali, dizüstü × 1 | `Cancelled`, "Ödeme reddedildi ..." | `Compensated` (stok iade edildi) | Sipariş başarısız |
+</details>
 
-Örnek istek:
-
-```http
-POST http://localhost:5202/api/orders
-Content-Type: application/json
-
-{ "customerId": "11111111-1111-1111-1111-111111111111",
-  "items": [ { "productId": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "quantity": 2 } ] }
-```
-
-### Nerede ne görülür
-
-| Nerede | Ne bakılır |
-|---|---|
-| Aspire paneli, **Traces** | Bir siparişin POST'tan bildirime kadar bütün adımları tek bir trace altında, servisten servise sırayla. |
-| Aspire paneli, **Console** (notification-service) | Her sipariş için bir `[BİLDİRİM]` satırı. |
-| RabbitMQ paneli, **Queues and Streams** | Altı servis kuyruğu "stream" tipinde. Mesajlar okunduktan sonra da stream'de durur. Kalıcı hata olursa `{servis}_error` kuyrukları dolar. |
-| RabbitMQ paneli, **Exchanges** | Her mesaj türü için bir `SharedBus:...` exchange'i. |
-| `sagadb`, saga tablosu | Her saga'nın `CurrentState`, tutar ve sebep bilgisi. |
-| MongoDB, `products` | Senaryo 4'ten sonra dizüstü stoğunun yeniden 5 olduğu ve rezervasyonun silindiği. |
-
-### Garantileri denemek
-
-- **Kaldığı yerden devam:** Bir servisi (örneğin payment-service) Aspire panelinden durdurun, bir sipariş gönderin, sonra servisi yeniden başlatın. Servis, saklanan offset'ten devam edip bekleyen komutu işler ve saga tamamlanır.
-- **Tek aktif tüketici:** Bir servisin ikinci bir kopyasını çalıştırırsanız RabbitMQ panelinde stream'in iki tüketicisi görünür, ama mesajları yalnızca biri işler. Aktif olan kapanınca diğeri devralır.
+---
 
 ## Bilinen sınırlamalar
 
-- **Ön sürüm paket:** Stream desteği MassTransit 9.3.1 ile geldi ve şu an yalnızca ön sürüm (`9.3.1-develop.256`) olarak yayımlanıyor. Belgeler bu özelliği "Early Access" olarak işaretliyor; kararlı sürüm çıkınca paket sürümü güncellenmeli.
-- **Lisans:** MassTransit v9 ücretlidir. Ücretsiz v8 stream'i yalnızca AMQP üzerinden okuyabildiği için (broker'da offset ve tek aktif tüketici yok) bu projede v9 seçildi.
-- **Broker'ın tekrar yazılan mesajı ayıklaması yok:** Yayımlama AMQP ile yapılır. Tekrarlar adımların kendisinde karşılanır (bkz. [Teslim garantileri](#teslim-garantileri)).
-- **Sipariş kaydı ile saga başlangıcı atomik değil:** `POST /api/orders` siparişi kaydettikten sonra `SagaStarted` yayımlanamazsa (örneğin RabbitMQ o an kapalıysa) istek hata döner ve sipariş "Pending" kalır. Kalıcı çözümü outbox desenidir (Cosmos DB'de change feed ile yapılabilir); demo sade kalsın diye eklenmedi.
-- **Azure'a dağıtım:** Ödeme veritabanı yerelde bir Postgres container'ıdır. Azure'da aynı bağlantı adresi PostgreSQL uyumlu bir veritabanını (örneğin Azure HorizonDB) gösterebilir; dağıtım yapılandırması bu projede yok.
-
-## Yeni bir şey eklemek
-
-**Yeni bir HTTP endpoint'i:** Customer, Product ve Payment servisleri web projesidir ve Gateway rotaları hazırdır. İlgili servisin `Program.cs` dosyasına `app.MapGet("/api/products", ...)` gibi bir endpoint eklemeniz yeterli; Gateway'den hemen erişilebilir olur.
-
-**Saga'ya yeni bir adım:**
-
-1. Komut ve olay kayıtlarını [Messages.cs](shared/SharedBus/Messages.cs) dosyasına ekleyin (`CorrelatedBy<Guid>` ile).
-2. Adımı işleyecek serviste bir `IConsumer<YeniKomut>` yazın ve `AddSagaBus(...)` çağrısında kaydedin. Adımı, aynı mesaj ikinci kez gelirse zarar vermeyecek şekilde yazın.
-3. [OrderSaga.cs](src/orchestrator/SagaOrchestrator/OrderSaga.cs) dosyasına yeni bir `State` ve olaylar ekleyip `During(...)` bloğunda geçişi tanımlayın. Başarısız olabiliyorsa `Cancel(...)` ile telafi yoluna bağlayın.
-
-**Yeni bir servis:** AppHost'a `AddDotnetProject(...)` ile ekleyin, `WithReference(rabbitmq)` ve `WithEnvironment("MT_LICENSE", mtLicense)` verin. Servis kendi adını taşıyan bir stream'den okur: `builder.AddSagaBus("yeni-servis", x => x.AddConsumer<...>())`.
+| Konu | Açıklama |
+|---|---|
+| **Ön sürüm paket** | Stream desteği MassTransit 9.3.1 ile geldi ve şu an yalnızca ön sürüm (`9.3.1-develop.256`) olarak yayımlanıyor; özellik "Early Access" durumundadır. |
+| **Lisans** | MassTransit v9 ücretlidir. Ücretsiz v8, stream'i yalnızca AMQP üzerinden okuyabildiği için (broker'da offset ve tek aktif tüketici yok) tercih edilmedi. |
+| **Yayında tekrar ayıklama** | Yayımlama AMQP ile yapıldığından broker tekrar yazılan mesajı ayıklamaz; tekrarlar adımlarda karşılanır. |
+| **Atomik olmayan başlangıç** | `POST /api/orders` siparişi kaydettikten sonra `SagaStarted` yayımlanamazsa sipariş `Pending` kalır. Kalıcı çözüm outbox desenidir (ör. Cosmos DB change feed); demo sadeliği için eklenmedi. |
+| **Bulut dağıtımı** | Ödeme veritabanı yerelde bir PostgreSQL container'ıdır; Azure'da PostgreSQL uyumlu bir hizmet (ör. Azure HorizonDB) kullanılabilir. Dağıtım yapılandırması bu projede yer almaz. |
